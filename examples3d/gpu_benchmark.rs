@@ -164,7 +164,7 @@ async fn benchmark_gpu(
         std::io::Write::flush(&mut std::io::stdout()).ok();
         
         // Create GPU solver
-        let mut gpu_solver = match GpuFluidSolver::new(particle_count).await {
+        let mut gpu_solver = match GpuFluidSolver::new(particle_count, particle_radius, 2.0).await {
             Ok(solver) => solver,
             Err(e) => {
                 println!("Failed to create GPU solver: {}", e);

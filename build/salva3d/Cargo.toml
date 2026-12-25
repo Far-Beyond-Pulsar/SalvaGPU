@@ -18,7 +18,7 @@ workspace = true
 default = ["dim3"]
 dim3 = []
 parallel = ["rayon"]
-gpu-acceleration = ["wgpu", "bytemuck", "encase", "futures"]
+gpu-acceleration = ["wgpu", "bytemuck", "futures"]
 rapier = ["parry", "rapier3d"]
 sampling = ["rapier"]
 rapier-testbed = ["rapier", "rapier_testbed3d", "graphics"]
@@ -51,8 +51,10 @@ bitflags = "2.6.0"
 # GPU acceleration dependencies
 wgpu = { version = "23", optional = true }
 bytemuck = { version = "1.14", features = ["derive"], optional = true }
-encase = { version = "0.10", optional = true }
 futures = { version = "0.3", optional = true }
+
+[dev-dependencies]
+pollster = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bevy = { version = "0.15", default-features = false, features = [

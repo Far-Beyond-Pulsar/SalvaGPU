@@ -25,8 +25,18 @@ impl GpuContext {
     pub async fn with_power_preference(
         power_preference: PowerPreference,
     ) -> Result<Self, GpuContextError> {
+        Self::with_adapter_options(Backends::all(), power_preference, false).await
+    }
+
+    /// Creates a context on the given backends. `force_fallback_adapter` picks a software
+    /// adapter (WARP on Windows), which needs no graphics card.
+    pub async fn with_adapter_options(
+        backends: Backends,
+        power_preference: PowerPreference,
+        force_fallback_adapter: bool,
+    ) -> Result<Self, GpuContextError> {
         let instance = Instance::new(InstanceDescriptor {
-            backends: Backends::all(),
+            backends,
             ..Default::default()
         });
 
@@ -34,7 +44,7 @@ impl GpuContext {
             .request_adapter(&RequestAdapterOptions {
                 power_preference,
                 compatible_surface: None,
-                force_fallback_adapter: false,
+                force_fallback_adapter,
             })
             .await
             .ok_or(GpuContextError::NoAdapter)?;

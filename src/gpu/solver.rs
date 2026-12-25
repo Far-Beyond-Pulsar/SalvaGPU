@@ -3,543 +3,337 @@
 use crate::gpu::{
     buffer::DeltaBufferManager,
     context::GpuContext,
-    particle_data::{GpuParticle, ParticleIndex, SimulationParams},
+    particle_data::{GpuParticle, ShaderParams, SimulationParams},
     pipeline::GpuPipelines,
 };
 use crate::math::{Real, Vector};
 use crate::object::Fluid;
 use std::mem::size_of;
-use wgpu::{BufferUsages, CommandEncoderDescriptor, util::DeviceExt};
+use wgpu::{BufferUsages, CommandEncoderDescriptor, ComputePipeline};
 
-/// GPU-resident fluid solver that keeps all simulation state on the GPU
+const PARTICLE_USAGE: BufferUsages = BufferUsages::STORAGE.union(BufferUsages::COPY_SRC);
+/// Particles summed by one invocation of `sum_errors`.
+const BLOCK: u32 = 256;
+
+/// DFSPH for fluid particles with all particle data resident on the GPU.
+///
+/// It computes what `LiquidWorld` with a `DFSPHSolver<CubicSplineKernel, CubicSplineKernel>`
+/// computes for fluids alone. Boundaries, coupling, interaction groups and the forces other
+/// than gravity and artificial viscosity are not supported.
 pub struct GpuFluidSolver {
     context: GpuContext,
     pipelines: GpuPipelines,
-    
-    // GPU buffers
-    particles_buffer: DeltaBufferManager<GpuParticle>,
-    particle_indices_buffer: DeltaBufferManager<ParticleIndex>,
-    grid_cells_buffer: wgpu::Buffer,
-    dfsph_data_buffer: wgpu::Buffer,
-    velocity_corrections_buffer: wgpu::Buffer,
+    particles: DeltaBufferManager<GpuParticle>,
     params_buffer: wgpu::Buffer,
-    
-    // Simulation parameters
-    params: SimulationParams,
-    
-    // Particle count
+    state_buffer: wgpu::Buffer,
+    head_buffer: wgpu::Buffer,
+    next_buffer: wgpu::Buffer,
+    partial_buffer: wgpu::Buffer,
+    /// Settings, read at every step.
+    pub params: SimulationParams,
     num_particles: usize,
+    table_size: u32,
+    particle_radius: Real,
+    h: Real,
+    prev_inv_dt: Real,
+}
+
+fn storage(context: &GpuContext, label: &str, words: usize) -> wgpu::Buffer {
+    context.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (words.max(4) * size_of::<u32>()) as u64,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
 }
 
 impl GpuFluidSolver {
-    /// Creates a new GPU fluid solver
-    pub async fn new(initial_capacity: usize) -> Result<Self, String> {
+    /// Creates a solver on the default high-performance adapter.
+    ///
+    /// The kernel radius is `particle_radius * smoothing_factor * 2.0`, as in `LiquidWorld::new`.
+    pub async fn new(
+        initial_capacity: usize,
+        particle_radius: Real,
+        smoothing_factor: Real,
+    ) -> Result<Self, String> {
         let context = GpuContext::new().await.map_err(|e| e.to_string())?;
+        Ok(Self::with_context(
+            context,
+            initial_capacity,
+            particle_radius,
+            smoothing_factor,
+        ))
+    }
+
+    /// Creates a solver on an existing device.
+    pub fn with_context(
+        context: GpuContext,
+        initial_capacity: usize,
+        particle_radius: Real,
+        smoothing_factor: Real,
+    ) -> Self {
+        let capacity = initial_capacity.max(1);
         let pipelines = GpuPipelines::new(&context.device);
-        
-        // Create buffers
-        let particles_buffer = DeltaBufferManager::new(
+        let particles = DeltaBufferManager::new(
             &context.device,
-            initial_capacity,
-            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            "Particles Buffer",
+            capacity,
+            PARTICLE_USAGE,
+            "Salva particles",
         );
-        
-        let particle_indices_buffer = DeltaBufferManager::new(
-            &context.device,
-            initial_capacity,
-            BufferUsages::STORAGE,
-            "Particle Indices Buffer",
-        );
-        
-        // Grid cells buffer (dummy 1 cell for now)
-        let grid_cells_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Grid Cells Buffer"),
-            size: (size_of::<[u32; 2]>() * 1) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        
-        // DFSPH data buffer (alpha, predicted_density, divergence per particle)
-        let dfsph_data_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("DFSPH Data Buffer"),
-            size: (size_of::<[f32; 4]>() * initial_capacity) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        
-        // Velocity corrections buffer
-        let velocity_corrections_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Velocity Corrections Buffer"),
-            size: (size_of::<[f32; 4]>() * initial_capacity) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        
-        let params = SimulationParams::default();
-        let params_buffer = context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Simulation Params"),
-            contents: bytemuck::cast_slice(&[params]),
+        let params_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Salva params"),
+            size: size_of::<ShaderParams>() as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        
-        Ok(Self {
+        let state_buffer = storage(&context, "Salva solver state", 4);
+        let table_size = (2 * capacity as u32).next_power_of_two();
+        let head_buffer = storage(&context, "Salva grid heads", table_size as usize);
+        let next_buffer = storage(&context, "Salva grid links", capacity);
+        let partial_buffer = storage(
+            &context,
+            "Salva error sums",
+            capacity.div_ceil(BLOCK as usize),
+        );
+
+        Self {
             context,
             pipelines,
-            particles_buffer,
-            particle_indices_buffer,
-            grid_cells_buffer,
-            dfsph_data_buffer,
-            velocity_corrections_buffer,
+            particles,
             params_buffer,
-            params,
+            state_buffer,
+            head_buffer,
+            next_buffer,
+            partial_buffer,
+            params: SimulationParams::default(),
             num_particles: 0,
-        })
+            table_size,
+            particle_radius,
+            h: particle_radius * smoothing_factor * 2.0,
+            prev_inv_dt: 0.0,
+        }
     }
-    
-    /// Initializes the solver with fluid data from CPU
+
+    /// Replaces the simulated particles with those of `fluids`.
     pub fn init_from_fluids(&mut self, fluids: &[Fluid]) {
-        // Convert CPU fluid data to GPU format
-        let mut gpu_particles = Vec::new();
-        
-        for fluid in fluids {
+        let mut data = Vec::new();
+
+        for (fluid_id, fluid) in fluids.iter().enumerate() {
             for i in 0..fluid.num_particles() {
-                let pos = fluid.positions[i];
-                let vel = fluid.velocities[i];
-                let mass = fluid.particle_mass(i);
-                
-                let gpu_particle = GpuParticle {
-                    #[cfg(feature = "dim2")]
-                    position: [pos.x, pos.y, 0.0, 1.0],
-                    #[cfg(feature = "dim3")]
-                    position: [pos.x, pos.y, pos.z, 1.0],
-                    
-                    #[cfg(feature = "dim2")]
-                    velocity: [vel.x, vel.y, 0.0, 0.0],
-                    #[cfg(feature = "dim3")]
-                    velocity: [vel.x, vel.y, vel.z, 0.0],
-                    
-                    force: [0.0, 0.0, 0.0, 0.0],
-                    density_pressure_mass_alpha: [fluid.density0, 0.0, mass, 0.0],
-                    velocity_change: [0.0, 0.0, 0.0, 0.0],
-                };
-                
-                gpu_particles.push(gpu_particle);
+                let mut particle: GpuParticle = bytemuck::Zeroable::zeroed();
+                for d in 0..crate::math::DIM {
+                    particle.position[d] = fluid.positions[i][d];
+                    particle.velocity[d] = fluid.velocities[i][d];
+                }
+                particle.physics = [0.0, 0.0, fluid.particle_mass(i), fluid.density0];
+                particle.solve[2] = fluid_id as f32;
+                data.push(particle);
             }
         }
-        
-        self.num_particles = gpu_particles.len();
-        self.params.num_particles = self.num_particles as u32;
-        
-        // Upload to GPU
-        if gpu_particles.len() > self.particles_buffer.capacity() {
-            self.particles_buffer.resize(
+
+        if data.len() > self.particles.capacity() {
+            let capacity = data.len();
+            self.particles.resize(
                 &self.context.device,
-                gpu_particles.len(),
-                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-                "Particles Buffer",
+                capacity,
+                PARTICLE_USAGE,
+                "Salva particles",
             );
-            self.particle_indices_buffer.resize(
-                &self.context.device,
-                gpu_particles.len(),
-                BufferUsages::STORAGE,
-                "Particle Indices Buffer",
+            self.table_size = (2 * capacity as u32).next_power_of_two();
+            self.head_buffer = storage(&self.context, "Salva grid heads", self.table_size as usize);
+            self.next_buffer = storage(&self.context, "Salva grid links", capacity);
+            self.partial_buffer = storage(
+                &self.context,
+                "Salva error sums",
+                capacity.div_ceil(BLOCK as usize),
             );
         }
-        
-        self.particles_buffer.update_range(0, &gpu_particles);
-        self.particles_buffer.mark_all_dirty();
-        
-        // Update params
-        self.context.queue.write_buffer(
-            &self.params_buffer,
-            0,
-            bytemuck::cast_slice(&[self.params]),
-        );
+
+        self.num_particles = data.len();
+        self.prev_inv_dt = 0.0;
+        self.particles.update_range(0, &data);
     }
-    
-    /// Performs one simulation step entirely on the GPU using DFSPH
-    /// Matches the CPU DFSPHSolver::step() implementation
-    pub fn step(&mut self, dt: Real, gravity: &Vector<Real>) {
-        // Update simulation parameters
-        self.params.dt = dt;
-        self.params.inv_dt = 1.0 / dt;
-        
+
+    /// Moves one particle. Only the changed particles are uploaded before the next step.
+    pub fn set_particle(&mut self, index: usize, position: &[f32; 4], velocity: &[f32; 4]) {
+        if index < self.num_particles {
+            let mut particle = self.particles.cpu_data()[index];
+            particle.position = *position;
+            particle.velocity = *velocity;
+            self.particles.update(index, particle);
+        }
+    }
+
+    fn shader_params(&self, dt: Real, gravity: &Vector<Real>) -> ShaderParams {
+        let mut g = [0.0; 4];
+        for d in 0..crate::math::DIM {
+            g[d] = gravity[d];
+        }
+        let h = self.h;
         #[cfg(feature = "dim2")]
-        {
-            self.params.gravity = [gravity.x, gravity.y, 0.0, 0.0];
-        }
+        let kernel_norm = (40.0 / 7.0) / (std::f32::consts::PI * h * h);
         #[cfg(feature = "dim3")]
-        {
-            self.params.gravity = [gravity.x, gravity.y, gravity.z, 0.0];
+        let kernel_norm = 8.0 / (std::f32::consts::PI * h * h * h);
+
+        ShaderParams {
+            gravity: g,
+            dt,
+            inv_dt: if dt == 0.0 { 0.0 } else { 1.0 / dt },
+            prev_inv_dt: self.prev_inv_dt,
+            h,
+            num_particles: self.num_particles as u32,
+            table_size: self.table_size,
+            dim: crate::math::DIM as u32,
+            min_neighbors: if crate::math::DIM == 2 { 6 } else { 20 },
+            kernel_norm,
+            viscosity: self.params.viscosity,
+            speed_of_sound: self.params.speed_of_sound,
+            viscosity_alpha: self.params.viscosity_alpha,
+            viscosity_beta: self.params.viscosity_beta,
+            max_density_error: self.params.max_density_error,
+            max_divergence_error: self.params.max_divergence_error,
+            _padding: 0,
         }
-        
-        self.context.queue.write_buffer(
+    }
+
+    /// Performs one simulation step of length `dt`.
+    pub fn step(&mut self, dt: Real, gravity: &Vector<Real>) {
+        if self.num_particles == 0 {
+            return;
+        }
+
+        let params = self.shader_params(dt, gravity);
+        self.context
+            .queue
+            .write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
+        self.particles.sync_to_gpu(&self.context.queue);
+        self.prev_inv_dt = params.inv_dt;
+
+        let entries = [
             &self.params_buffer,
-            0,
-            bytemuck::cast_slice(&[self.params]),
-        );
-        
-        // Sync any pending CPU updates to GPU
-        self.particles_buffer.sync_to_gpu(&self.context.queue);
-        self.particle_indices_buffer.sync_to_gpu(&self.context.queue);
-        
-        let workgroup_size = 256;
-        let num_workgroups = (self.num_particles as u32 + workgroup_size - 1) / workgroup_size;
-        
-        // DFSPH Algorithm (matching CPU implementation):
-        // 1. Compute alpha (stiffness factors)
-        // 2. Divergence solve (make velocity field divergence-free)
-        // 3. Apply non-pressure forces and predict advection
-        // 4. Integrate positions
-        // 5. Pressure solve (correct density errors)
-        
-        let mut encoder = self.context.device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("DFSPH Simulation Step"),
-        });
-        
-        // Helper to create bind group for DFSPH passes (needs all 6 bindings)
-        let create_dfsph_bind_group = |pipeline: &wgpu::ComputePipeline| {
-            self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("DFSPH Bind Group"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.particles_buffer.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.particle_indices_buffer.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.grid_cells_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.dfsph_data_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: self.velocity_corrections_buffer.as_entire_binding(),
-                    },
-                ],
+            self.particles.buffer(),
+            &self.head_buffer,
+            &self.next_buffer,
+            &self.partial_buffer,
+            &self.state_buffer,
+        ];
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding: binding as u32,
+                resource: buffer.as_entire_binding(),
             })
-        };
-        
-        // Step 1: Compute Alpha (stiffness factors for pressure solve)
+            .collect();
+        let bind_group = self
+            .context
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Salva DFSPH bind group"),
+                layout: &self.pipelines.layout,
+                entries: &entries,
+            });
+
+        let n = self.num_particles as u32;
+        let per_particle = n.div_ceil(64);
+        let blocks = n.div_ceil(BLOCK);
+        let p = &self.pipelines;
+
+        let mut encoder = self
+            .context
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Salva DFSPH step"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Compute Alpha"),
+                label: Some("Salva DFSPH"),
                 timestamp_writes: None,
             });
-            let bind_group = create_dfsph_bind_group(&self.pipelines.dfsph_compute_alpha_pipeline);
-            pass.set_pipeline(&self.pipelines.dfsph_compute_alpha_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(num_workgroups, 1, 1);
-        }
-        
-        // Step 2: Divergence Solve (iterative correction for divergence-free velocity)
-        for iter in 0..self.params.max_divergence_iter {
-            // Compute divergence
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&format!("Compute Divergence Iter {}", iter)),
-                    timestamp_writes: None,
-                });
-                let bind_group = create_dfsph_bind_group(&self.pipelines.dfsph_compute_divergence_pipeline);
-                pass.set_pipeline(&self.pipelines.dfsph_compute_divergence_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(num_workgroups, 1, 1);
+            let mut run = |pipeline: &ComputePipeline, groups: u32| {
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(groups, 1, 1);
+            };
+
+            run(&p.clear_grid, self.table_size.div_ceil(64));
+            run(&p.build_grid, per_particle);
+            run(&p.compute_densities, per_particle);
+            run(&p.compute_alphas, per_particle);
+
+            run(&p.reset_state, 1);
+            for _ in 0..self.params.max_divergence_iter {
+                run(&p.compute_divergences, per_particle);
+                run(&p.sum_errors, blocks);
+                run(&p.decide_divergence, 1);
+                run(&p.correct_divergence, per_particle);
             }
-            
-            // Correct divergence error (computes velocity_change)
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&format!("Correct Divergence Iter {}", iter)),
-                    timestamp_writes: None,
-                });
-                let bind_group = create_dfsph_bind_group(&self.pipelines.dfsph_correct_divergence_pipeline);
-                pass.set_pipeline(&self.pipelines.dfsph_correct_divergence_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(num_workgroups, 1, 1);
+
+            run(&p.apply_velocity_changes, per_particle);
+            run(&p.compute_accelerations, per_particle);
+            run(&p.integrate_accelerations, per_particle);
+
+            run(&p.reset_state, 1);
+            for _ in 0..self.params.max_pressure_iter {
+                run(&p.predict_densities, per_particle);
+                run(&p.sum_errors, blocks);
+                run(&p.decide_density, 1);
+                run(&p.correct_density, per_particle);
             }
-            
-            // TODO: Check convergence and break early if error < max_divergence_error
-            // For now, just do fixed iterations
+
+            run(&p.update_positions, per_particle);
         }
-        
-        // Step 2.5: Apply velocity corrections from divergence solve
-        // This matches CPU update_velocities(): velocity += velocity_change
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Apply Velocity Corrections"),
-                timestamp_writes: None,
-            });
-            let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Apply Velocity Corrections Bind Group"),
-                layout: &self.pipelines.apply_velocity_corrections_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.particles_buffer.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.velocity_corrections_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            pass.set_pipeline(&self.pipelines.apply_velocity_corrections_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(num_workgroups, 1, 1);
-        }
-        
-        // Step 2.6: Clear velocity corrections for next iteration
-        // This matches CPU: velocity_changes.fill(0.0)
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Clear Velocity Corrections"),
-                timestamp_writes: None,
-            });
-            let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Clear Velocity Corrections Bind Group"),
-                layout: &self.pipelines.clear_velocity_corrections_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.particles_buffer.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.velocity_corrections_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            pass.set_pipeline(&self.pipelines.clear_velocity_corrections_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(num_workgroups, 1, 1);
-        }
-        
-        // Step 3: Apply non-pressure forces (viscosity, surface tension, gravity)
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Apply Forces"),
-                timestamp_writes: None,
-            });
-            let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Forces Bind Group"),
-                layout: &self.pipelines.forces_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.particles_buffer.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.particle_indices_buffer.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            pass.set_pipeline(&self.pipelines.forces_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(num_workgroups, 1, 1);
-        }
-        
-        // Step 4: Integrate positions (semi-implicit Euler)
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Integrate"),
-                timestamp_writes: None,
-            });
-            let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Integration Bind Group"),
-                layout: &self.pipelines.integrate_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.particles_buffer.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            pass.set_pipeline(&self.pipelines.integrate_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(num_workgroups, 1, 1);
-        }
-        
-        // Step 5: Pressure Solve (iterative correction for constant density)
-        for iter in 0..self.params.max_pressure_iter {
-            // Predict density after position update
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&format!("Predict Density Iter {}", iter)),
-                    timestamp_writes: None,
-                });
-                let bind_group = create_dfsph_bind_group(&self.pipelines.dfsph_predict_density_pipeline);
-                pass.set_pipeline(&self.pipelines.dfsph_predict_density_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(num_workgroups, 1, 1);
-            }
-            
-            // Correct density error
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&format!("Correct Density Iter {}", iter)),
-                    timestamp_writes: None,
-                });
-                let bind_group = create_dfsph_bind_group(&self.pipelines.dfsph_correct_density_pipeline);
-                pass.set_pipeline(&self.pipelines.dfsph_correct_density_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(num_workgroups, 1, 1);
-            }
-            
-            // TODO: Check convergence and break early if error < max_density_error
-            // For now, just do fixed iterations
-        }
-        
-        // Step 5.5: Apply position corrections from pressure solve
-        // This matches CPU update_positions(): position += (velocity + velocity_change) * dt
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Apply Position Corrections"),
-                timestamp_writes: None,
-            });
-            let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Apply Position Corrections Bind Group"),
-                layout: &self.pipelines.apply_position_corrections_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.particles_buffer.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.velocity_corrections_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            pass.set_pipeline(&self.pipelines.apply_position_corrections_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(num_workgroups, 1, 1);
-        }
-        
-        // Submit all commands
         let _ = self.context.queue.submit(Some(encoder.finish()));
     }
-    
-    /// Read particle data back from GPU for comparison/debugging
+
+    /// Reads the particles back from the GPU. This stalls until the GPU is done.
     pub async fn read_particles(&self) -> Result<Vec<GpuParticle>, String> {
-        // Ensure all GPU work is complete
-        let _ = self.context.device.poll(wgpu::Maintain::Wait);
-        
-        // Create staging buffer
-        let staging_buffer = self.context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Staging Buffer"),
-            size: (self.num_particles * size_of::<GpuParticle>()) as u64,
+        if self.num_particles == 0 {
+            return Ok(Vec::new());
+        }
+
+        let size = (self.num_particles * size_of::<GpuParticle>()) as u64;
+        let staging = self.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Salva readback"),
+            size,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        
-        // Copy from GPU to staging
-        let mut encoder = self.context.device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Readback"),
-        });
-        encoder.copy_buffer_to_buffer(
-            self.particles_buffer.buffer(),
-            0,
-            &staging_buffer,
-            0,
-            (self.num_particles * size_of::<GpuParticle>()) as u64,
-        );
+        let mut encoder = self
+            .context
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Salva readback"),
+            });
+        encoder.copy_buffer_to_buffer(self.particles.buffer(), 0, &staging, 0, size);
         let _ = self.context.queue.submit(Some(encoder.finish()));
-        
-        // Map and read
-        let buffer_slice = staging_buffer.slice(..);
+
+        let slice = staging.slice(..);
         let (tx, rx) = futures::channel::oneshot::channel();
-        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            tx.send(result).unwrap();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
         });
-        
         let _ = self.context.device.poll(wgpu::Maintain::Wait);
-        rx.await.unwrap().map_err(|e| format!("Failed to map buffer: {:?}", e))?;
-        
-        let data = buffer_slice.get_mapped_range();
-        let particles: Vec<GpuParticle> = bytemuck::cast_slice(&data).to_vec();
-        
-        drop(data);
-        staging_buffer.unmap();
-        
+        rx.await
+            .map_err(|_| "The map callback was dropped".to_string())?
+            .map_err(|e| format!("Failed to map buffer: {:?}", e))?;
+
+        let particles = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        staging.unmap();
         Ok(particles)
     }
-    
-    // /// Reads particle data back from GPU (expensive - use sparingly!)
-    // pub async fn read_particles(&self) -> Result<Vec<GpuParticle>, String> {
-    //     use crate::gpu::buffer::ReadbackBuffer;
-        
-    //     let readback = ReadbackBuffer::new(
-    //         &self.context.device,
-    //         self.num_particles,
-    //         "Particle Readback",
-    //     );
-        
-    //     let mut encoder = self.context.device.create_command_encoder(&CommandEncoderDescriptor {
-    //         label: Some("Readback Encoder"),
-    //     });
-        
-    //     encoder.copy_buffer_to_buffer(
-    //         self.particles_buffer.buffer(),
-    //         0,
-    //         readback.buffer(),
-    //         0,
-    //         (self.num_particles * size_of::<GpuParticle>()) as u64,
-    //     );
-        
-    //     let _ = self.context.queue.submit(Some(encoder.finish()));
-        
-    //     readback.read().await
-    // }
-    
-    /// Returns the number of particles in the simulation
+
+    /// Returns the number of particles in the simulation.
     pub fn num_particles(&self) -> usize {
         self.num_particles
     }
-    
-    /// Updates simulation parameters
-    pub fn set_params(&mut self, params: SimulationParams) {
-        self.params = params;
-        self.context.queue.write_buffer(
-            &self.params_buffer,
-            0,
-            bytemuck::cast_slice(&[self.params]),
-        );
+
+    /// The radius of the particles.
+    pub fn particle_radius(&self) -> Real {
+        self.particle_radius
     }
-    
-    /// Returns a reference to the GPU context
+
+    /// Returns a reference to the GPU context.
     pub fn context(&self) -> &GpuContext {
         &self.context
     }
